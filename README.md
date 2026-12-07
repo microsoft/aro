@@ -148,6 +148,35 @@ Common variations (append overrides after `--`, e.g. `... --cfg nanogpt -- optim
 * **Resuming:** relaunch the same command; training continues from the latest checkpoint
   (see [Appendix D](#outputs-checkpoints-and-resuming)).
 
+## Transferring hyperparameters from AdamW to ARO
+
+Start from an AdamW run tuned for your model and batch size. The
+[ARO paper](https://arxiv.org/abs/2602.09006v1) (§§4.4, 5.1 and Appendix B.1.2) transfers
+the learning-rate schedule by matching the **RMS of the optimizer update**, not by copying
+AdamW's moment coefficients.
+
+1. **Keep the learning-rate schedule and weight decay.** Start with the same peak learning
+   rate, warmup, decay schedule, and decoupled `weight_decay` as your AdamW baseline.
+2. **Match the update scale on the ARO matrices.** Set `constant_norm=True` and `alpha=0.2`.
+   ARO normalizes each matrix's update direction to roughly unit RMS, then applies
+   `lr * alpha`. The paper uses `0.2` as an approximate RMS of the AdamW update direction
+   before applying the learning rate. For example, at `lr=6e-4`, the ARO update has RMS
+   approximately `1.2e-4` before weight decay. Keep `lr=6e-4` in the optimizer: `alpha` does
+   not scale the separate `lr * weight_decay` factor.
+3. **Use ARO-specific momentum settings.** Start with `momentum=0.95` and
+   `sinkhorn_steps=5` for `AroSinkhorn`, as in the paper. These are recipe settings, not a
+   conversion of AdamW's `betas`. If using `AroAdam`, the bundled recipe uses
+   `momentum=0.95` before rotation and `betas=(0.0, 0.95)` in the rotated basis.
+4. **Leave the other parameters on AdamW.** For the mixed setup, switch only hidden weight
+   matrices to ARO. Keep embeddings, the output head, biases, and normalization weights
+   on AdamW with their baseline settings. The bundled `mixed-arosinkhorn` recipe already
+   sets the AroSinkhorn options above; its AdamW fallback uses `betas=(0.9, 0.95)` and
+   shares the recipe's `lr`, `weight_decay`, and `eps` (see [optimizer recipes](#optimizer-recipes)).
+
+This is a starting point, not a guarantee that the AdamW schedule is optimal for ARO.
+Compare against the AdamW baseline before retuning. If you disable `constant_norm`, the
+update-scale match no longer applies; retune the learning rate.
+
 -----------------------------------------------------------------
 
 # :mountain: Contributing
@@ -268,8 +297,8 @@ examples use two parameter splits:
 
 * `momentum` is applied to the raw gradient before rotation. AroAdam's `betas` drive the Adam
   moments in the rotated basis.
-* With `constant_norm=True`, each update is normalized to roughly unit RMS (aligning its scale
-  with AdamW), and the parameter step is `lr * alpha * update`. Weight decay is decoupled
+* With `constant_norm=True`, each update is normalized to roughly unit RMS, and the parameter
+  step is `lr * alpha * update`. Weight decay is decoupled
   (`p -= lr * weight_decay * p`).
 * `update_freq` controls how often the rotation is refreshed. `u_processor` (from
   `aro.processors.u`) selects the rotation update: `SCQRUpdate(rotation_jitter)` (default),
@@ -619,8 +648,7 @@ adapter factors are not supported.
 
 For fair and informative benchmarks, we recommend aligning optimization settings across methods as closely as possible.
 
-- **RMSNorm alignment**: in our paper, we tune the AdamW baseline and align RMSNorms of Muon and ARO to AdamW, similar to Muon Moonlight. To reproduce results/behavior in the paper, as well as for easier hyperparameter transfer, we recommend keeping RMSNorm aligned when comparing methods.
-- **When benchmarking without RMSNorm**: optimization dynamics may differ, so the learning rate should be re-tuned accordingly. In practice, this often requires a substantially different (often larger) learning rate than in RMSNorm-based settings.
+- **Update RMS alignment**: see [Transferring hyperparameters from AdamW to ARO](#transferring-hyperparameters-from-adamw-to-aro) for how to match the update scale before comparing optimizers.
 - **Variance adaptation parity**: when comparing against optimizers that explicitly use variance adaptation, we recommend applying the corresponding variance-adaptation mechanism to ARO as well, so the comparison better isolates optimizer behavior rather than differences in adaptation features.
 - **SCQR for faster rotation updates**: in our work, we proposed to use SCQR instead of a standard QR to accelerate computation. The ARO constructors and example configs use `rotation_jitter=1e-9`; standalone `SCQRUpdate` and `SCQRConfig` default to `1e-7`. If you encounter very frequent fallbacks to QR or other numerical issues, especially for larger models, we recommend trying `1e-7` instead, e.g. with the trainer override `optimizer.u_processor.rotation_jitter=1e-7` or `SCQRUpdate(rotation_jitter=1e-7)` in your own code. `chol-qr` / `CholQrUpdate` are aliases of SCQR.
 
